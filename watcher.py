@@ -1,6 +1,8 @@
 import os
 import time
+import json
 import re
+from datetime import datetime
 import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
@@ -10,136 +12,133 @@ load_dotenv()
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 WATCH_URL = os.getenv("WATCH_URL")
-KEYWORDS = [k.strip() for k in (os.getenv("KEYWORDS") or "").split(",") if k.strip()]
 INTERVAL = int(os.getenv("INTERVAL_SECONDS") or "60")
 
+FORMAT_FILTER = [x.strip().lower() for x in (os.getenv("FORMAT_FILTER") or "").split(",") if x.strip()]
+
+STATE_FILE = "state.json"
+
 HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/122.0 Safari/537.36"
-    )
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/122.0 Safari/537.36"
 }
 
-def die(msg: str):
-    raise SystemExit(msg)
-
 def send_telegram(text: str):
-    if not BOT_TOKEN or not CHAT_ID:
-        die("Ошибка: не заполнены TELEGRAM_BOT_TOKEN или TELEGRAM_CHAT_ID в .env")
-
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    payload = {"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": True}
-    r = requests.post(url, json=payload, timeout=20)
-    r.raise_for_status()
+    requests.post(url, json={"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": True}, timeout=20)
 
 def fetch_html(url: str) -> str:
-    r = requests.get(url, headers=HEADERS, timeout=25)
+    r = requests.get(url, headers=HEADERS, timeout=25, allow_redirects=True)
     r.raise_for_status()
     return r.text
 
-def extract_text(html: str) -> str:
+def parse_int_safe(x: str) -> int:
+    m = re.search(r"\d+", x or "")
+    return int(m.group()) if m else 0
+
+def is_available(state_text: str) -> bool:
+    s = (state_text or "").lower()
+    return ("available seats" in s) or ("posti disponibili" in s)
+
+def make_key(fmt, uni, city, date, deadline):
+    return " | ".join([fmt.strip(), uni.strip(), city.strip(), date.strip(), deadline.strip()])
+
+def load_state():
+    if not os.path.exists(STATE_FILE):
+        return {}
+    with open(STATE_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+def save_state(state):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+def extract_rows(html: str):
     soup = BeautifulSoup(html, "html.parser")
-    text = soup.get_text(separator="\n")
-    lines = [ln.strip() for ln in text.splitlines()]
-    lines = [ln for ln in lines if ln]
-    return "\n".join(lines)
+    table = soup.find("table")
+    if not table:
+        return []
 
-def find_keyword_hits(text: str):
-    hits = []
-    low = text.lower()
-    for kw in KEYWORDS:
-        if kw.lower() in low:
-            hits.append(kw)
-    return hits
+    rows = []
+    for tr in table.find_all("tr"):
+        tds = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+        if len(tds) < 8:
+            continue
 
-def extract_available_seats(text: str):
-    """
-    Пытаемся вытащить число мест рядом с AVAILABLE SEATS / POSTI DISPONIBILI.
-    Если не найдём число — вернём None.
-    """
-    patterns = [
-        r"AVAILABLE\s+SEATS\D*(\d+)",
-        r"POSTI\s+DISPONIBILI\D*(\d+)",
-    ]
-    for pat in patterns:
-        m = re.search(pat, text, flags=re.IGNORECASE)
-        if m:
-            try:
-                return int(m.group(1))
-            except ValueError:
-                return None
-    return None
+        fmt, uni, region, city, deadline, seats_raw, state_txt, date = tds[:8]
+
+        if FORMAT_FILTER and fmt.strip().lower() not in FORMAT_FILTER:
+            continue
+
+        rows.append({
+            "format": fmt,
+            "university": uni,
+            "city": city,
+            "deadline": deadline,
+            "seats_raw": seats_raw,
+            "seats": parse_int_safe(seats_raw),
+            "state": state_txt,
+            "date": date,
+            "available": is_available(state_txt),
+            "key": make_key(fmt, uni, city, date, deadline),
+        })
+
+    return rows
 
 def main():
-    if not WATCH_URL:
-        die("Ошибка: не заполнен WATCH_URL в .env (вставь ссылку на страницу со слотами)")
+    print("CISIA watcher started")
 
-    print("✅ CISIA watcher запущен")
-    print("URL:", WATCH_URL)
-    print("Keywords:", KEYWORDS if KEYWORDS else "(нет)")
-    print("Interval:", INTERVAL, "сек.")
-    print("Нажми Ctrl+C чтобы остановить.\n")
+    start_time = datetime.now().strftime("%H:%M:%S")
 
-    last_state = None  # будем хранить состояние "есть места / нет мест"
-    last_notified_at = 0  # защита от спама
+    send_telegram(
+        f"🤖 CISIA Watcher запущен\n\n"
+        f"🕒 Время: {start_time}\n"
+        f"🔁 Проверка: каждые {INTERVAL} сек\n"
+        f"📡 Формат: {', '.join(FORMAT_FILTER) if FORMAT_FILTER else 'Все'}\n\n"
+        f"Сообщу, как только ОТКРОЮТСЯ МЕСТА."
+    )
 
-    # стартовое сообщение
-    send_telegram("✅ Мониторинг CISIA (CEnT@HOME/CASA) запущен. Сообщу, когда появятся места.")
+    prev = load_state()
 
     while True:
         try:
             html = fetch_html(WATCH_URL)
-            text = extract_text(html)
-            low = text.lower()
+            rows = extract_rows(html)
 
-            # Проверяем, что это именно CEnT@HOME / CEnT@CASA (чтобы не ловить CEnT@UNI)
-            is_home = ("cent@home" in low) or ("cent@casa" in low)
+            now = {}
 
-            # Ловим ключевые слова "места доступны"
-            hits = find_keyword_hits(text) if KEYWORDS else []
+            for r in rows:
+                key = r["key"]
+                now[key] = {"available": r["available"], "seats": r["seats"]}
 
-            # Пытаемся вытащить конкретное число мест
-            seats = extract_available_seats(text)
+                old = prev.get(key, {"available": False, "seats": 0})
 
-            # Считаем текущее состояние:
-            # "available" если есть home и найден триггер, и (если удалось) seats > 0
-            if is_home and hits:
-                if seats is None:
-                    state = "available_unknown_count"
-                else:
-                    state = "available" if seats > 0 else "not_available"
-            else:
-                state = "not_available"
+                opened = False
+                diff = 0
 
-            # Уведомляем только при переходе в "available..."
-            if state.startswith("available") and last_state != state:
-                now = time.time()
-                # антиспам: не чаще 1 сообщения в 120 секунд
-                if now - last_notified_at >= 120:
-                    msg = [
-                        "🚨 Появились места для CEnT@HOME / CEnT@CASA!",
-                        f"🔎 Триггер: {', '.join(hits)}",
-                    ]
-                    if seats is not None:
-                        msg.append(f"🎟️ Мест: {seats}")
-                    msg.append(f"Ссылка: {WATCH_URL}")
-                    send_telegram("\n".join(msg))
-                    last_notified_at = now
+                if not old["available"] and r["available"]:
+                    opened = True
+                    diff = r["seats"]
 
-            last_state = state
+                elif old["available"] and r["available"] and r["seats"] > old["seats"]:
+                    opened = True
+                    diff = r["seats"] - old["seats"]
 
-        except requests.HTTPError as e:
-            # 403/429 → увеличь интервал
-            try:
-                send_telegram(f"⚠️ HTTP ошибка: {e}\nЕсли это 429/403 — увеличь INTERVAL_SECONDS.\nURL: {WATCH_URL}")
-            except Exception:
-                pass
+                if opened:
+                    send_telegram(
+                        "🎟️ ОТКРЫЛИСЬ МЕСТА!\n\n"
+                        f"📍 {r['city']}\n"
+                        f"🏛️ {r['university']}\n"
+                        f"🧾 {r['format']}\n"
+                        f"📅 {r['date']}\n"
+                        f"🎟️ Мест: {r['seats_raw']} (+{diff})\n\n"
+                        f"{WATCH_URL}"
+                    )
+
+            prev = now
+            save_state(prev)
+
         except Exception as e:
-            try:
-                send_telegram(f"⚠️ Ошибка мониторинга: {type(e).__name__}: {e}")
-            except Exception:
-                pass
+            send_telegram(f"⚠️ Ошибка: {e}")
 
         time.sleep(INTERVAL)
 
